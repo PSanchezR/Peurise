@@ -1,0 +1,135 @@
+# CAPA 2 · Keycloak: IAM, SSO (OIDC/SAML), MFA y federación con AD/LDAP.
+# 2 nodos en clúster (caché Infinispan con descubrimiento JDBC_PING sobre su PostgreSQL propia).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: keycloak-postgres
+  namespace: identidad
+  labels: { app: keycloak-postgres }
+spec:
+  serviceName: keycloak-postgres
+  replicas: 1
+  selector: { matchLabels: { app: keycloak-postgres } }
+  template:
+    metadata:
+      labels: { app: keycloak-postgres }
+    spec:
+      nodeSelector: { sec.corp/zona-servidores: "true" }
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:${POSTGRES_VERSION}
+          env:
+            - { name: POSTGRES_DB, value: keycloak }
+            - { name: POSTGRES_USER, value: keycloak }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: keycloak-db, key: password } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports: [ { containerPort: 5432 } ]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "keycloak"] }
+            periodSeconds: 10
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits:   { memory: 512Mi }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 5Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keycloak-postgres, namespace: identidad }
+spec:
+  selector: { app: keycloak-postgres }
+  ports: [ { port: 5432 } ]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  namespace: identidad
+  labels: { app: keycloak }
+spec:
+  replicas: 1          # deploy.sh lo escala a KEYCLOAK_REPLICAS tras importar el realm
+  selector: { matchLabels: { app: keycloak } }
+  template:
+    metadata:
+      labels: { app: keycloak }
+    spec:
+      nodeSelector: { sec.corp/zona-servidores: "true" }
+      automountServiceAccountToken: false
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector: { matchLabels: { app: keycloak } }
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION}
+          args: ["start", "--import-realm"]
+          env:
+            - { name: KC_DB, value: postgres }
+            - { name: KC_DB_URL, value: "jdbc:postgresql://keycloak-postgres:5432/keycloak" }
+            - { name: KC_DB_USERNAME, value: keycloak }
+            - name: KC_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: keycloak-db, key: password } }
+            # URL pública (a través de BunkerWeb) y consola de administración solo por la "VPN"
+            - { name: KC_HOSTNAME, value: "https://sso.${DOMAIN}" }
+            - { name: KC_HOSTNAME_ADMIN, value: "http://localhost:8180" }
+            - { name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC, value: "true" }
+            - { name: KC_HTTP_ENABLED, value: "true" }
+            - { name: KC_PROXY_HEADERS, value: xforwarded }
+            - { name: KC_HEALTH_ENABLED, value: "true" }
+            - { name: KC_METRICS_ENABLED, value: "true" }
+            - { name: KC_CACHE, value: ispn }
+            - { name: KC_LOG_CONSOLE_OUTPUT, value: json }
+            # Registro de eventos de seguridad (logins fallidos, cambios admin) -> stdout -> Wazuh
+            - { name: KC_LOG_LEVEL, value: "INFO,org.keycloak.events:DEBUG" }
+            # Cuenta de emergencia local (realm master): guárdese en sobre cerrado
+            - { name: KC_BOOTSTRAP_ADMIN_USERNAME, value: emergencia }
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: keycloak-admin, key: password } }
+            - { name: JAVA_OPTS_KC_HEAP, value: "-XX:MaxRAMPercentage=70" }
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: mgmt, containerPort: 9000 }
+            - { name: jgroups, containerPort: 7800 }
+          startupProbe:
+            httpGet: { path: /health/started, port: 9000 }
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 9000 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health/live, port: 9000 }
+            periodSeconds: 20
+          volumeMounts:
+            - { name: realm, mountPath: /opt/keycloak/data/import, readOnly: true }
+          resources:
+            requests: { cpu: 250m, memory: 768Mi }
+            limits:   { memory: 1536Mi }
+      volumes:
+        - name: realm
+          secret: { secretName: keycloak-realm }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keycloak, namespace: identidad, labels: { app: keycloak } }
+spec:
+  selector: { app: keycloak }
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: keycloak, namespace: identidad }
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: keycloak } }
