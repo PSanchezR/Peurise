@@ -1,0 +1,61 @@
+# CAPA 2 · Restic: repositorio en un servidor de backups aislado (namespace/zona "backup").
+# rest-server en modo --append-only: los clientes pueden añadir copias pero NO borrarlas
+# ni modificarlas (copia inmutable frente a ransomware). La purga (forget/prune) la hace
+# solo un administrador, desde el bastión, con otra credencial.
+# Regla 3-2-1: 1) datos originales  2) este repositorio (otro soporte)
+#              3) copia fuera de la sede: CronJob restic-offsite (restic copy a S3/SFTP externo).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rest-server
+  namespace: backup
+  labels: { app: rest-server }
+spec:
+  serviceName: rest-server
+  replicas: 1
+  selector: { matchLabels: { app: rest-server } }
+  template:
+    metadata:
+      labels: { app: rest-server }
+    spec:
+      nodeSelector: { sec.corp/zona-backup: "true" }
+      automountServiceAccountToken: false
+      initContainers:
+        - name: htpasswd
+          image: httpd:2.4-alpine
+          command: ["sh", "-c", "htpasswd -Bbc /auth/.htpasswd \"$REST_USER\" \"$REST_PASS\""]
+          env:
+            - name: REST_USER
+              valueFrom: { secretKeyRef: { name: rest-server-auth, key: username } }
+            - name: REST_PASS
+              valueFrom: { secretKeyRef: { name: rest-server-auth, key: password } }
+          volumeMounts: [ { name: auth, mountPath: /auth } ]
+      containers:
+        - name: rest-server
+          image: restic/rest-server:${REST_SERVER_VERSION}
+          env:
+            - { name: OPTIONS, value: "--append-only --private-repos --prometheus --htpasswd-file /auth/.htpasswd" }
+          ports: [ { containerPort: 8000 } ]
+          readinessProbe:
+            tcpSocket: { port: 8000 }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: auth, mountPath: /auth, readOnly: true }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { memory: 512Mi }
+      volumes:
+        - name: auth
+          emptyDir: { medium: Memory }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: ${BACKUP_SIZE} } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: rest-server, namespace: backup }
+spec:
+  selector: { app: rest-server }
+  ports: [ { port: 8000 } ]

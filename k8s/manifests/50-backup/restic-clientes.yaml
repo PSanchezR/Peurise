@@ -1,0 +1,251 @@
+# Clientes de Restic (uno por "servidor"). Todos siguen el mismo patrón:
+#   1) bao-login: el pod se autentica en OpenBao con su ServiceAccount y obtiene las credenciales
+#   2) volcado:   genera los datos (pg_dump, snapshot de Raft, gitlab-backup...)
+#   3) restic:    copia cifrada, incremental y deduplicada al rest-server append-only
+# Los registros (RESTIC_RESULT=OK|FAIL) los recoge el agente de Wazuh del nodo.
+
+# ------------------------------------------------------------------ Keycloak (datos centrales)
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: restic-keycloak-db, namespace: identidad }
+spec:
+  schedule: "15 1 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: restic-backup
+          restartPolicy: OnFailure
+          initContainers:
+            - name: bao-login
+              image: quay.io/openbao/openbao:${OPENBAO_VERSION}
+              command: ["sh", "/scripts/bao-login.sh"]
+              env: [ { name: BAO_ROLE, value: restic } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts } ]
+            - name: volcado
+              image: postgres:${POSTGRES_VERSION}
+              command: ["sh", "-c", "pg_dump -h keycloak-postgres -U keycloak -Fc keycloak > /backup/keycloak.dump"]
+              env:
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: keycloak-db, key: password } }
+              volumeMounts: [ { name: backup, mountPath: /backup } ]
+          containers:
+            - name: restic
+              image: restic/restic:${RESTIC_VERSION}
+              command: ["sh", "/scripts/restic-backup.sh"]
+              env: [ { name: REPO_NAME, value: identidad-keycloak } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts }, { name: backup, mountPath: /backup } ]
+          volumes:
+            - { name: secrets, emptyDir: { medium: Memory } }
+            - { name: backup,  emptyDir: {} }
+            - { name: scripts, configMap: { name: restic-scripts } }
+---
+# ------------------------------------------------------------------ Base de datos de la aplicación
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: restic-appdb, namespace: bbdd }
+spec:
+  schedule: "30 1 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: restic-backup
+          restartPolicy: OnFailure
+          initContainers:
+            - name: bao-login
+              image: quay.io/openbao/openbao:${OPENBAO_VERSION}
+              command: ["sh", "/scripts/bao-login.sh"]
+              env: [ { name: BAO_ROLE, value: restic } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts } ]
+            - name: volcado
+              image: postgres:${POSTGRES_VERSION}
+              command: ["sh", "-c", "pg_dump -h appdb -U app -Fc app > /backup/appdb.dump"]
+              env:
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: appdb, key: password } }
+              volumeMounts: [ { name: backup, mountPath: /backup } ]
+          containers:
+            - name: restic
+              image: restic/restic:${RESTIC_VERSION}
+              command: ["sh", "/scripts/restic-backup.sh"]
+              env: [ { name: REPO_NAME, value: bbdd-appdb } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts }, { name: backup, mountPath: /backup } ]
+          volumes:
+            - { name: secrets, emptyDir: { medium: Memory } }
+            - { name: backup,  emptyDir: {} }
+            - { name: scripts, configMap: { name: restic-scripts } }
+---
+# Prueba de restauración trimestral (el documento la exige cada trimestre)
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: restic-prueba-restauracion, namespace: bbdd }
+spec:
+  schedule: "0 5 1 */3 *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: restic-backup
+          restartPolicy: Never
+          initContainers:
+            - name: bao-login
+              image: quay.io/openbao/openbao:${OPENBAO_VERSION}
+              command: ["sh", "/scripts/bao-login.sh"]
+              env: [ { name: BAO_ROLE, value: restic } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts } ]
+          containers:
+            - name: restic
+              image: restic/restic:${RESTIC_VERSION}
+              command: ["sh", "/scripts/restic-restore-test.sh"]
+              env: [ { name: REPO_NAME, value: bbdd-appdb } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts }, { name: restore, mountPath: /restore } ]
+          volumes:
+            - { name: secrets, emptyDir: { medium: Memory } }
+            - { name: restore, emptyDir: {} }
+            - { name: scripts, configMap: { name: restic-scripts } }
+---
+# ------------------------------------------------------------------ OpenBao (snapshot de Raft)
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: restic-openbao, namespace: secretos }
+spec:
+  schedule: "45 1 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: restic-backup
+          restartPolicy: OnFailure
+          initContainers:
+            - name: bao-login
+              image: quay.io/openbao/openbao:${OPENBAO_VERSION}
+              command: ["sh", "/scripts/bao-login.sh"]
+              env: [ { name: BAO_ROLE, value: restic-openbao } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts } ]
+            - name: volcado
+              image: quay.io/openbao/openbao:${OPENBAO_VERSION}
+              command: ["sh", "-c", "BAO_TOKEN=$(cat /secrets/bao_token) bao operator raft snapshot save /backup/openbao-raft.snap"]
+              env: [ { name: BAO_ADDR, value: "http://openbao-active.secretos.svc.cluster.local:8200" } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: backup, mountPath: /backup } ]
+          containers:
+            - name: restic
+              image: restic/restic:${RESTIC_VERSION}
+              command: ["sh", "/scripts/restic-backup.sh"]
+              env: [ { name: REPO_NAME, value: secretos-openbao } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts }, { name: backup, mountPath: /backup } ]
+          volumes:
+            - { name: secrets, emptyDir: { medium: Memory } }
+            - { name: backup,  emptyDir: {} }
+            - { name: scripts, configMap: { name: restic-scripts } }
+---
+# ------------------------------------------------------------------ Grabaciones del bastión
+# Se copian al repositorio inmutable: quedan fuera del alcance de los administradores.
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: restic-grabaciones, namespace: gestion }
+spec:
+  schedule: "*/30 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: restic-backup
+          restartPolicy: OnFailure
+          affinity:   # el volumen es RWO: el pod tiene que ir al mismo nodo que Guacamole
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector: { matchLabels: { app: guacamole } }
+          initContainers:
+            - name: bao-login
+              image: quay.io/openbao/openbao:${OPENBAO_VERSION}
+              command: ["sh", "/scripts/bao-login.sh"]
+              env: [ { name: BAO_ROLE, value: restic } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts } ]
+          containers:
+            - name: restic
+              image: restic/restic:${RESTIC_VERSION}
+              command: ["sh", "/scripts/restic-backup.sh"]
+              env: [ { name: REPO_NAME, value: gestion-grabaciones } ]
+              volumeMounts:
+                - { name: secrets, mountPath: /secrets }
+                - { name: scripts, mountPath: /scripts }
+                - { name: recordings, mountPath: /backup, readOnly: true }
+          volumes:
+            - { name: secrets, emptyDir: { medium: Memory } }
+            - { name: scripts, configMap: { name: restic-scripts } }
+            - { name: recordings, persistentVolumeClaim: { claimName: guacamole-recordings, readOnly: true } }
+---
+# ------------------------------------------------------------------ GitLab (datos centrales)
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: restic-gitlab, namespace: desarrollo }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: gitlab-backup-exec, namespace: desarrollo }
+rules:
+  - { apiGroups: [""], resources: [pods], verbs: [get, list] }
+  - { apiGroups: [""], resources: [pods/exec], verbs: [create] }
+  - { apiGroups: [apps], resources: [deployments], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: gitlab-backup-exec, namespace: desarrollo }
+subjects: [ { kind: ServiceAccount, name: restic-gitlab, namespace: desarrollo } ]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: gitlab-backup-exec }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: restic-gitlab, namespace: desarrollo }
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          serviceAccountName: restic-gitlab
+          restartPolicy: OnFailure
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector: { matchLabels: { app: gitlab } }
+          initContainers:
+            - name: bao-login
+              image: quay.io/openbao/openbao:${OPENBAO_VERSION}
+              command: ["sh", "/scripts/bao-login.sh"]
+              env: [ { name: BAO_ROLE, value: restic-gitlab } ]
+              volumeMounts: [ { name: secrets, mountPath: /secrets }, { name: scripts, mountPath: /scripts } ]
+            - name: gitlab-backup
+              image: registry.k8s.io/kubectl:${KUBECTL_VERSION}
+              command: ["kubectl", "exec", "-n", "desarrollo", "deploy/gitlab", "-c", "gitlab", "--",
+                        "gitlab-backup", "create", "STRATEGY=copy", "SKIP=registry,artifacts"]
+          containers:
+            - name: restic
+              image: restic/restic:${RESTIC_VERSION}
+              command: ["sh", "/scripts/restic-backup.sh"]
+              env: [ { name: REPO_NAME, value: desarrollo-gitlab } ]
+              volumeMounts:
+                - { name: secrets, mountPath: /secrets }
+                - { name: scripts, mountPath: /scripts }
+                - { name: data,   mountPath: /backup/backups, subPath: backups, readOnly: true }
+                - { name: config, mountPath: /backup/config, readOnly: true }
+          volumes:
+            - { name: secrets, emptyDir: { medium: Memory } }
+            - { name: scripts, configMap: { name: restic-scripts } }
+            - { name: data,   persistentVolumeClaim: { claimName: gitlab-data, readOnly: true } }
+            - { name: config, persistentVolumeClaim: { claimName: gitlab-config, readOnly: true } }
