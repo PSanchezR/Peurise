@@ -1,0 +1,165 @@
+# CAPA 2 · Apache Guacamole: bastión web para SSH, RDP y VNC con grabación de sesiones.
+# - Solo accesible desde la "VPN" de administradores (en el lab: kubectl port-forward).
+# - Login exclusivamente con Keycloak (OIDC + MFA). Se elimina la cuenta guacadmin por defecto.
+# - Las grabaciones se guardan en un volumen que se copia al repositorio append-only de Restic.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: guacamole-initdb-extra, namespace: gestion }
+data:
+  99-endurecer.sql: |
+    -- Administrador = usuario de Keycloak "secadmin" (sin contraseña local utilizable)
+    INSERT INTO guacamole_entity (name, type) VALUES ('secadmin', 'USER');
+    INSERT INTO guacamole_user (entity_id, password_hash, password_salt, password_date)
+      SELECT entity_id, decode(repeat('00', 32), 'hex'), NULL, now()
+      FROM guacamole_entity WHERE name = 'secadmin' AND type = 'USER';
+    INSERT INTO guacamole_system_permission (entity_id, permission)
+      SELECT entity_id, p::guacamole_system_permission_type
+      FROM guacamole_entity,
+           unnest(ARRAY['ADMINISTER','CREATE_CONNECTION','CREATE_CONNECTION_GROUP',
+                        'CREATE_SHARING_PROFILE','CREATE_USER','CREATE_USER_GROUP']) AS p
+      WHERE name = 'secadmin' AND type = 'USER';
+    -- Grupo de Keycloak sec-admins con los mismos permisos
+    INSERT INTO guacamole_entity (name, type) VALUES ('sec-admins', 'USER_GROUP');
+    INSERT INTO guacamole_user_group (entity_id) SELECT entity_id FROM guacamole_entity WHERE name='sec-admins' AND type='USER_GROUP';
+    INSERT INTO guacamole_system_permission (entity_id, permission)
+      SELECT entity_id, 'ADMINISTER' FROM guacamole_entity WHERE name='sec-admins' AND type='USER_GROUP';
+    -- Fuera la cuenta por defecto guacadmin/guacadmin
+    DELETE FROM guacamole_entity WHERE name = 'guacadmin' AND type = 'USER';
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: guacamole-postgres
+  namespace: gestion
+  labels: { app: guacamole-postgres }
+spec:
+  serviceName: guacamole-postgres
+  replicas: 1
+  selector: { matchLabels: { app: guacamole-postgres } }
+  template:
+    metadata:
+      labels: { app: guacamole-postgres }
+    spec:
+      nodeSelector: { sec.corp/zona-gestion: "true" }
+      automountServiceAccountToken: false
+      initContainers:
+        # Genera el esquema con el script oficial incluido en la imagen de Guacamole
+        - name: schema
+          image: guacamole/guacamole:${GUACAMOLE_VERSION}
+          command: ["sh", "-c", "/opt/guacamole/bin/initdb.sh --postgresql > /initdb/01-schema.sql && cp /extra/99-endurecer.sql /initdb/"]
+          volumeMounts:
+            - { name: initdb, mountPath: /initdb }
+            - { name: extra,  mountPath: /extra }
+      containers:
+        - name: postgres
+          image: postgres:${POSTGRES_VERSION}
+          env:
+            - { name: POSTGRES_DB, value: guacamole_db }
+            - { name: POSTGRES_USER, value: guacamole }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: guacamole-db, key: password } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports: [ { containerPort: 5432 } ]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "guacamole"] }
+          volumeMounts:
+            - { name: data,   mountPath: /var/lib/postgresql/data }
+            - { name: initdb, mountPath: /docker-entrypoint-initdb.d }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { memory: 256Mi }
+      volumes:
+        - name: initdb
+          emptyDir: {}
+        - name: extra
+          configMap: { name: guacamole-initdb-extra }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 2Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: guacamole-postgres, namespace: gestion }
+spec:
+  selector: { app: guacamole-postgres }
+  ports: [ { port: 5432 } ]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: guacamole-recordings, namespace: gestion }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 10Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guacamole
+  namespace: gestion
+  labels: { app: guacamole }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: guacamole } }
+  template:
+    metadata:
+      labels: { app: guacamole }
+    spec:
+      nodeSelector: { sec.corp/zona-gestion: "true" }
+      automountServiceAccountToken: false
+      securityContext: { fsGroup: 1000 }
+      initContainers:
+        - name: permisos-grabaciones
+          image: busybox:1.36
+          command: ["sh", "-c", "chmod 2770 /recordings"]
+          volumeMounts: [ { name: recordings, mountPath: /recordings } ]
+      containers:
+        - name: guacd
+          image: guacamole/guacd:${GUACAMOLE_VERSION}
+          ports: [ { containerPort: 4822 } ]
+          volumeMounts: [ { name: recordings, mountPath: /var/lib/guacamole/recordings } ]
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { memory: 512Mi }
+        - name: guacamole
+          image: guacamole/guacamole:${GUACAMOLE_VERSION}
+          env:
+            - { name: GUACD_HOSTNAME, value: localhost }
+            - { name: GUACD_PORT, value: "4822" }
+            - { name: POSTGRESQL_HOSTNAME, value: guacamole-postgres }
+            - { name: POSTGRESQL_DATABASE, value: guacamole_db }
+            - { name: POSTGRESQL_USER, value: guacamole }
+            - { name: POSTGRESQL_USERNAME, value: guacamole }
+            - name: POSTGRESQL_PASSWORD
+              valueFrom: { secretKeyRef: { name: guacamole-db, key: password } }
+            - { name: POSTGRESQL_AUTO_CREATE_ACCOUNTS, value: "true" }
+            # OIDC contra Keycloak (el navegador va a sso.${DOMAIN}; las claves se leen por dentro)
+            - { name: OPENID_AUTHORIZATION_ENDPOINT, value: "https://sso.${DOMAIN}/realms/corp/protocol/openid-connect/auth" }
+            - { name: OPENID_JWKS_ENDPOINT, value: "http://keycloak.identidad.svc.cluster.local:8080/realms/corp/protocol/openid-connect/certs" }
+            - { name: OPENID_ISSUER, value: "https://sso.${DOMAIN}/realms/corp" }
+            - { name: OPENID_CLIENT_ID, value: guacamole }
+            - { name: OPENID_REDIRECT_URI, value: "http://localhost:8080/guacamole/" }
+            - { name: OPENID_USERNAME_CLAIM_TYPE, value: preferred_username }
+            - { name: OPENID_GROUPS_CLAIM_TYPE, value: groups }
+            - { name: EXTENSION_PRIORITY, value: openid }
+            - { name: RECORDING_SEARCH_PATH, value: /var/lib/guacamole/recordings }
+          ports: [ { containerPort: 8080 } ]
+          readinessProbe:
+            httpGet: { path: /guacamole/, port: 8080 }
+            initialDelaySeconds: 15
+          volumeMounts: [ { name: recordings, mountPath: /var/lib/guacamole/recordings, readOnly: true } ]
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits:   { memory: 768Mi }
+      volumes:
+        - name: recordings
+          persistentVolumeClaim: { claimName: guacamole-recordings }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: guacamole, namespace: gestion }
+spec:
+  selector: { app: guacamole }
+  ports: [ { name: http, port: 8080, targetPort: 8080 } ]
