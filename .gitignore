@@ -1,0 +1,10 @@
+# Estado generado por deploy.sh: CA interna, secretos aleatorios, claves de desellado
+# y token raíz de OpenBao, repositorio clonado de Wazuh. NUNCA debe versionarse.
+k8s/.estado/
+
+# Configuración local (puede contener URLs de webhooks y ajustes de cada entorno)
+k8s/config.env
+
+# Python
+__pycache__/
+*.pyc
