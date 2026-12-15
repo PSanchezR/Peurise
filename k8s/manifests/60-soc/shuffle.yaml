@@ -1,0 +1,191 @@
+# CAPA 3 · Shuffle (SOAR): recibe alertas de nivel alto de Wazuh por webhook y actúa por API
+# sobre OPNsense, Keycloak, Wazuh y GitLab. Orborus lanza los workers como pods en este namespace.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: shuffle-opensearch
+  namespace: soc
+  labels: { app: shuffle-opensearch }
+spec:
+  serviceName: shuffle-opensearch
+  replicas: 1
+  selector: { matchLabels: { app: shuffle-opensearch } }
+  template:
+    metadata:
+      labels: { app: shuffle-opensearch }
+    spec:
+      nodeSelector: { sec.corp/zona-seguridad: "true" }
+      automountServiceAccountToken: false
+      securityContext: { fsGroup: 1000 }
+      containers:
+        - name: opensearch
+          image: opensearchproject/opensearch:${SHUFFLE_OPENSEARCH_VERSION}
+          env:
+            - { name: discovery.type, value: single-node }
+            - { name: bootstrap.memory_lock, value: "false" }
+            - { name: DISABLE_SECURITY_PLUGIN, value: "true" }   # solo accesible dentro de la zona soc
+            - { name: DISABLE_INSTALL_DEMO_CONFIG, value: "true" }
+            - { name: OPENSEARCH_JAVA_OPTS, value: "-Xms512m -Xmx512m" }
+          ports: [ { containerPort: 9200 } ]
+          readinessProbe:
+            tcpSocket: { port: 9200 }
+            initialDelaySeconds: 20
+          volumeMounts: [ { name: data, mountPath: /usr/share/opensearch/data } ]
+          resources:
+            requests: { cpu: 100m, memory: 1Gi }
+            limits:   { memory: 1536Mi }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 10Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: shuffle-opensearch, namespace: soc }
+spec:
+  selector: { app: shuffle-opensearch }
+  ports: [ { port: 9200 } ]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: shuffle-files, namespace: soc }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 5Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shuffle-backend
+  namespace: soc
+  labels: { app: shuffle-backend }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: shuffle-backend } }
+  template:
+    metadata:
+      labels: { app: shuffle-backend }
+    spec:
+      nodeSelector: { sec.corp/zona-seguridad: "true" }
+      automountServiceAccountToken: false
+      containers:
+        - name: backend
+          image: ghcr.io/shuffle/shuffle-backend:${SHUFFLE_VERSION}
+          env:
+            - { name: SHUFFLE_OPENSEARCH_URL, value: "http://shuffle-opensearch:9200" }
+            - { name: SHUFFLE_ELASTIC, value: "true" }
+            - { name: SHUFFLE_APP_HOTLOAD_FOLDER, value: /shuffle-apps }
+            - { name: SHUFFLE_FILE_LOCATION, value: /shuffle-files }
+            - { name: BACKEND_HOSTNAME, value: shuffle-backend }
+            - { name: BACKEND_PORT, value: "5001" }
+            - { name: SHUFFLE_DEFAULT_USERNAME, value: socadmin }
+            - name: SHUFFLE_DEFAULT_PASSWORD
+              valueFrom: { secretKeyRef: { name: shuffle, key: admin-password } }
+            - name: SHUFFLE_DEFAULT_APIKEY
+              valueFrom: { secretKeyRef: { name: shuffle, key: api-key } }
+            - name: SHUFFLE_ENCRYPTION_MODIFIER
+              valueFrom: { secretKeyRef: { name: shuffle, key: encryption-modifier } }
+          ports: [ { containerPort: 5001 } ]
+          readinessProbe:
+            tcpSocket: { port: 5001 }
+            initialDelaySeconds: 15
+          volumeMounts:
+            - { name: files, mountPath: /shuffle-files }
+            - { name: apps,  mountPath: /shuffle-apps }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { memory: 1Gi }
+      volumes:
+        - { name: files, persistentVolumeClaim: { claimName: shuffle-files } }
+        - { name: apps,  emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: shuffle-backend, namespace: soc }
+spec:
+  selector: { app: shuffle-backend }
+  ports: [ { name: http, port: 5001, targetPort: 5001 } ]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shuffle-frontend
+  namespace: soc
+  labels: { app: shuffle-frontend }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: shuffle-frontend } }
+  template:
+    metadata:
+      labels: { app: shuffle-frontend }
+    spec:
+      nodeSelector: { sec.corp/zona-seguridad: "true" }
+      automountServiceAccountToken: false
+      containers:
+        - name: frontend
+          image: ghcr.io/shuffle/shuffle-frontend:${SHUFFLE_VERSION}
+          env:
+            - { name: BACKEND_HOSTNAME, value: shuffle-backend }
+          ports: [ { containerPort: 80 } ]
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits:   { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: shuffle-frontend, namespace: soc }
+spec:
+  selector: { app: shuffle-frontend }
+  ports: [ { name: http, port: 80, targetPort: 80 } ]
+---
+# Orborus: ejecuta los workflows creando pods de worker/apps en el namespace soc.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: shuffle-orborus, namespace: soc }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: shuffle-orborus, namespace: soc }
+rules:
+  - apiGroups: ["", apps]
+    resources: [pods, pods/log, services, deployments, replicasets]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: shuffle-orborus, namespace: soc }
+subjects: [ { kind: ServiceAccount, name: shuffle-orborus, namespace: soc } ]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: shuffle-orborus }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shuffle-orborus
+  namespace: soc
+  labels: { app: shuffle-orborus }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: shuffle-orborus } }
+  template:
+    metadata:
+      labels: { app: shuffle-orborus }
+    spec:
+      nodeSelector: { sec.corp/zona-seguridad: "true" }
+      serviceAccountName: shuffle-orborus
+      containers:
+        - name: orborus
+          image: ghcr.io/shuffle/shuffle-orborus:${SHUFFLE_VERSION}
+          env:
+            - { name: IS_KUBERNETES, value: "true" }
+            - { name: KUBERNETES_NAMESPACE, value: soc }
+            - { name: BASE_URL, value: "http://shuffle-backend:5001" }
+            - { name: ENVIRONMENT_NAME, value: Shuffle }
+            - { name: ORG, value: Shuffle }
+            - { name: SHUFFLE_WORKER_IMAGE, value: "ghcr.io/shuffle/shuffle-worker:${SHUFFLE_VERSION}" }
+            - { name: SHUFFLE_PASS_WORKER_PROXY, value: "false" }
+            - { name: SHUFFLE_ORBORUS_EXECUTION_CONCURRENCY, value: "5" }
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits:   { memory: 256Mi }
