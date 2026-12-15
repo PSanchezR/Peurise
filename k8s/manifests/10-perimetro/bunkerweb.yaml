@@ -1,0 +1,101 @@
+# CAPA 1 · BunkerWeb: WAF (ModSecurity + OWASP CRS), proxy inverso, TLS, límite de
+# peticiones y antibots. Es el ÚNICO servicio publicado hacia Internet (NodePort 30080/30443,
+# que OPNsense reenvía desde la IP pública).
+# Sus registros salen por stdout y los recoge el agente de Wazuh del nodo.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bunkerweb
+  namespace: perimetro
+  labels: { app: bunkerweb }
+spec:
+  replicas: ${BUNKERWEB_REPLICAS}
+  selector: { matchLabels: { app: bunkerweb } }
+  template:
+    metadata:
+      labels: { app: bunkerweb }
+    spec:
+      nodeSelector: { sec.corp/zona-dmz: "true" }
+      automountServiceAccountToken: false
+      containers:
+        - name: bunkerweb
+          image: bunkerity/bunkerweb-all-in-one:${BUNKERWEB_VERSION}
+          ports:
+            - { name: http,  containerPort: 8080 }
+            - { name: https, containerPort: 8443 }
+          env:
+            # ---------- globales
+            - { name: MULTISITE, value: "yes" }
+            - { name: SERVER_NAME, value: "app.${DOMAIN} sso.${DOMAIN} gitlab.${DOMAIN} registry.${DOMAIN}" }
+            - { name: DNS_RESOLVERS, value: "${KUBE_DNS_IP}" }
+            - { name: API_WHITELIST_IP, value: "127.0.0.0/8" }
+            - { name: SERVE_FILES, value: "no" }
+            - { name: DISABLE_DEFAULT_SERVER, value: "yes" }
+            - { name: AUTO_REDIRECT_HTTP_TO_HTTPS, value: "yes" }
+            - { name: USE_CUSTOM_SSL, value: "yes" }
+            - { name: CUSTOM_SSL_CERT, value: "/certs/tls.crt" }
+            - { name: CUSTOM_SSL_KEY,  value: "/certs/tls.key" }
+            - { name: USE_MODSECURITY, value: "yes" }
+            - { name: USE_MODSECURITY_CRS, value: "yes" }
+            - { name: USE_LIMIT_REQ, value: "yes" }
+            - { name: LIMIT_REQ_RATE, value: "20r/s" }
+            - { name: USE_BAD_BEHAVIOR, value: "yes" }
+            - { name: USE_BLACKLIST, value: "yes" }
+            - { name: USE_DNSBL, value: "no" }
+            - { name: USE_UI, value: "no" }
+            - { name: LOG_LEVEL, value: "notice" }
+            # ---------- app.${DOMAIN}: aplicación de producción (antibot activo)
+            - { name: app.${DOMAIN}_USE_REVERSE_PROXY, value: "yes" }
+            - { name: app.${DOMAIN}_REVERSE_PROXY_URL, value: "/" }
+            - { name: app.${DOMAIN}_REVERSE_PROXY_HOST, value: "http://demo-app.apps.svc.cluster.local:8080" }
+            - { name: app.${DOMAIN}_USE_ANTIBOT, value: "cookie" }
+            # ---------- sso.${DOMAIN}: Keycloak. Solo /realms y /resources; la consola /admin NO se publica.
+            - { name: sso.${DOMAIN}_USE_REVERSE_PROXY, value: "yes" }
+            - { name: sso.${DOMAIN}_REVERSE_PROXY_URL, value: "/realms/" }
+            - { name: sso.${DOMAIN}_REVERSE_PROXY_HOST, value: "http://keycloak.identidad.svc.cluster.local:8080" }
+            - { name: sso.${DOMAIN}_REVERSE_PROXY_URL_1, value: "/resources/" }
+            - { name: sso.${DOMAIN}_REVERSE_PROXY_HOST_1, value: "http://keycloak.identidad.svc.cluster.local:8080" }
+            - { name: sso.${DOMAIN}_LIMIT_REQ_RATE, value: "10r/s" }
+            # ---------- gitlab.${DOMAIN}: git por HTTPS genera 401 legítimos -> sin bad behavior
+            - { name: gitlab.${DOMAIN}_USE_REVERSE_PROXY, value: "yes" }
+            - { name: gitlab.${DOMAIN}_REVERSE_PROXY_URL, value: "/" }
+            - { name: gitlab.${DOMAIN}_REVERSE_PROXY_HOST, value: "http://gitlab.desarrollo.svc.cluster.local:80" }
+            - { name: gitlab.${DOMAIN}_REVERSE_PROXY_WS, value: "yes" }
+            - { name: gitlab.${DOMAIN}_MAX_CLIENT_SIZE, value: "512m" }
+            - { name: gitlab.${DOMAIN}_USE_BAD_BEHAVIOR, value: "no" }
+            - { name: gitlab.${DOMAIN}_LIMIT_REQ_RATE, value: "50r/s" }
+            # ---------- registry.${DOMAIN}: registro de imágenes de GitLab
+            - { name: registry.${DOMAIN}_USE_REVERSE_PROXY, value: "yes" }
+            - { name: registry.${DOMAIN}_REVERSE_PROXY_URL, value: "/" }
+            - { name: registry.${DOMAIN}_REVERSE_PROXY_HOST, value: "http://gitlab.desarrollo.svc.cluster.local:5050" }
+            - { name: registry.${DOMAIN}_MAX_CLIENT_SIZE, value: "0" }
+            - { name: registry.${DOMAIN}_USE_MODSECURITY, value: "no" }
+            - { name: registry.${DOMAIN}_USE_BAD_BEHAVIOR, value: "no" }
+            - { name: registry.${DOMAIN}_USE_LIMIT_REQ, value: "no" }
+          volumeMounts:
+            - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: data,  mountPath: /data }
+          readinessProbe:
+            tcpSocket: { port: 8443 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { memory: 1Gi }
+      volumes:
+        - name: certs
+          secret: { secretName: corp-wildcard-tls }
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bunkerweb
+  namespace: perimetro
+spec:
+  type: NodePort
+  selector: { app: bunkerweb }
+  ports:
+    - { name: http,  port: 80,  targetPort: 8080, nodePort: 30080 }
+    - { name: https, port: 443, targetPort: 8443, nodePort: 30443 }
