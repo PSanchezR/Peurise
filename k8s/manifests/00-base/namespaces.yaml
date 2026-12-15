@@ -1,0 +1,80 @@
+# Cada namespace equivale a una zona (VLAN) de OPNsense en el documento.
+# La etiqueta sec.corp/zona la usan las NetworkPolicies para permitir flujos entre zonas.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: perimetro
+  labels: { sec.corp/zona: dmz, pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: identidad
+  labels: { sec.corp/zona: servidores, sec.corp/backup-client: "true", pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: secretos
+  labels: { sec.corp/zona: servidores, sec.corp/backup-client: "true", pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gestion
+  labels: { sec.corp/zona: gestion, sec.corp/backup-client: "true", pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: backup
+  labels: { sec.corp/zona: backup, pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: soc
+  labels: { sec.corp/zona: seguridad, pod-security.kubernetes.io/enforce: baseline }
+---
+# Sensores de nodo (agente Wazuh y Suricata): necesitan acceso al host.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sensores
+  labels: { sec.corp/zona: seguridad, pod-security.kubernetes.io/enforce: privileged }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: desarrollo
+  labels: { sec.corp/zona: desarrollo, sec.corp/backup-client: "true", pod-security.kubernetes.io/enforce: privileged }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: runners
+  labels: { sec.corp/zona: runners, pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: despliegue
+  labels: { sec.corp/zona: despliegue, pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pruebas
+  labels: { sec.corp/zona: pruebas, pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: apps
+  labels: { sec.corp/zona: servidores, pod-security.kubernetes.io/enforce: baseline }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bbdd
+  labels: { sec.corp/zona: bbdd, sec.corp/backup-client: "true", pod-security.kubernetes.io/enforce: baseline }
