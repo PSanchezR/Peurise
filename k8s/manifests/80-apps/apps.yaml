@@ -1,0 +1,103 @@
+# Producción de ejemplo: un servidor de aplicación (zona servidores) detrás de BunkerWeb y su
+# base de datos (zona bbdd), que solo acepta conexiones de los servidores de aplicación.
+# La contraseña de la BD vive en OpenBao (secret/apps/appdb); aquí se refleja como Secret de K8s
+# para PostgreSQL. La pipeline sustituirá la imagen por una firmada de registry.${DOMAIN}.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: demo-app, namespace: apps }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: demo-app-html, namespace: apps }
+data:
+  index.html: |
+    <!doctype html><html lang="es"><meta charset="utf-8"><title>Aplicación corporativa</title>
+    <h1>Aplicación corporativa</h1><p>Servida a través de BunkerWeb (WAF) · ${DOMAIN}</p></html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: apps
+  labels: { app: demo-app }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: demo-app } }
+  template:
+    metadata:
+      labels: { app: demo-app }
+    spec:
+      nodeSelector: { sec.corp/zona-servidores: "true" }
+      serviceAccountName: demo-app
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          ports: [ { containerPort: 8080 } ]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: html, mountPath: /usr/share/nginx/html }
+            - { name: tmp,  mountPath: /tmp }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits:   { memory: 64Mi }
+      volumes:
+        - { name: html, configMap: { name: demo-app-html } }
+        - { name: tmp,  emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: demo-app, namespace: apps }
+spec:
+  selector: { app: demo-app }
+  ports: [ { port: 8080, targetPort: 8080 } ]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: appdb
+  namespace: bbdd
+  labels: { app: appdb }
+spec:
+  serviceName: appdb
+  replicas: 1
+  selector: { matchLabels: { app: appdb } }
+  template:
+    metadata:
+      labels: { app: appdb }
+    spec:
+      # En producción este nodo tiene el disco cifrado con LUKS (lo aporta el SO, no Kubernetes).
+      nodeSelector: { sec.corp/zona-bbdd: "true" }
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:${POSTGRES_VERSION}
+          env:
+            - { name: POSTGRES_DB, value: app }
+            - { name: POSTGRES_USER, value: app }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: appdb, key: password } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports: [ { containerPort: 5432 } ]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "app"] }
+          volumeMounts: [ { name: data, mountPath: /var/lib/postgresql/data } ]
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { memory: 512Mi }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 5Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: appdb, namespace: bbdd }
+spec:
+  selector: { app: appdb }
+  ports: [ { port: 5432 } ]
