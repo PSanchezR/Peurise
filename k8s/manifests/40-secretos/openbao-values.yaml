@@ -1,0 +1,54 @@
+# CAPA 4 · OpenBao (Helm chart openbao/openbao): almacén de secretos con rotación.
+# Clúster Raft de OPENBAO_REPLICAS nodos (3 en perfil ha) en la zona de servidores.
+# deploy.sh hace el init, el desellado, y configura: KV, auth kubernetes (Restic y apps),
+# auth jwt (pipelines de GitLab), auth oidc (Keycloak), transit (clave de Cosign) y auditoría.
+global:
+  tlsDisable: true          # Lab. En producción: certificados de la CA interna en el listener.
+injector:
+  enabled: false
+ui:
+  enabled: true
+server:
+  nodeSelector:
+    sec.corp/zona-servidores: "true"
+  affinity: |
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: openbao
+                component: server
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits:   { memory: 512Mi }
+  dataStorage:
+    enabled: true
+    size: 5Gi
+  auditStorage:
+    enabled: false
+  standalone:
+    enabled: false
+  ha:
+    enabled: true
+    replicas: ${OPENBAO_REPLICAS}
+    raft:
+      enabled: true
+      setNodeId: true
+      config: |
+        ui = true
+        listener "tcp" {
+          tls_disable     = 1
+          address         = "[::]:8200"
+          cluster_address = "[::]:8201"
+        }
+        storage "raft" {
+          path = "/openbao/data"
+          retry_join { leader_api_addr = "http://openbao-0.openbao-internal:8200" }
+          retry_join { leader_api_addr = "http://openbao-1.openbao-internal:8200" }
+          retry_join { leader_api_addr = "http://openbao-2.openbao-internal:8200" }
+        }
+        service_registration "kubernetes" {}
+        # Producción: desellado automático (seal "transit" contra otro OpenBao, o un KMS/HSM).
