@@ -1,0 +1,42 @@
+# Cosign: "el despliegue rechaza las imágenes que no estén firmadas".
+# Kyverno comprueba la firma en la admisión de pods de producción (namespace apps).
+# La clave pública sale de la clave "cosign" del motor transit de OpenBao (la privada nunca sale).
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: imagenes-firmadas-en-produccion
+  annotations:
+    policies.kyverno.io/title: Solo imágenes firmadas con Cosign en producción
+spec:
+  validationFailureAction: ${KYVERNO_ACTION}
+  webhookTimeoutSeconds: 30
+  background: false
+  rules:
+    - name: solo-registro-corporativo
+      match:
+        any:
+          - resources: { kinds: [Pod], namespaces: [apps] }
+      validate:
+        message: "En producción solo se admiten imágenes de registry.${DOMAIN}"
+        pattern:
+          spec:
+            containers:
+              - image: "registry.${DOMAIN}/*"
+    - name: verificar-firma-cosign
+      match:
+        any:
+          - resources: { kinds: [Pod], namespaces: [apps] }
+      verifyImages:
+        - imageReferences: ["registry.${DOMAIN}/*"]
+          mutateDigest: true
+          verifyDigest: true
+          required: true
+          imageRegistryCredentials:
+            secrets: [registry-corp]     # copia del deploy token en el namespace kyverno
+          attestors:
+            - entries:
+                - keys:
+                    publicKeys: |-
+${COSIGN_PUBLIC_KEY_INDENTED}
+                    rekor: { ignoreTlog: true }
+                    ctlog: { ignoreSCT: true }
