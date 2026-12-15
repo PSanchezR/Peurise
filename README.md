@@ -15,4 +15,3 @@ cd k8s
 ./deploy.sh up          # clúster kind + fases 0..6 (unos 14 GB de RAM)
 ```
 
-La historia de commits sigue el orden en que se construyó cada parte; `git log --reverse` la cuenta paso a paso.
