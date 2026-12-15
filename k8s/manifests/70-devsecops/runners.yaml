@@ -1,0 +1,34 @@
+# Permisos de los trabajos de CI.
+#  - ci-jobs (namespace runners): construye, analiza y despliega SOLO en "pruebas".
+#  - deployer (namespace despliegue): único con permiso en "apps" (producción); el runner
+#    asociado solo acepta trabajos de ramas protegidas con la etiqueta "prod-deploy".
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: ci-jobs, namespace: runners }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ci-jobs-despliega-en-pruebas, namespace: pruebas }
+subjects: [ { kind: ServiceAccount, name: ci-jobs, namespace: runners } ]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: deployer, namespace: despliegue }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: deployer, namespace: apps }
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, patch, update]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: deployer, namespace: apps }
+subjects: [ { kind: ServiceAccount, name: deployer, namespace: despliegue } ]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }

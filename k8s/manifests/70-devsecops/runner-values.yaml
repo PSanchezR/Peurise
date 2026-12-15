@@ -1,0 +1,34 @@
+# Helm chart gitlab/gitlab-runner. deploy.sh lo instala dos veces:
+#   - "gitlab-runner"      en ns runners    (RUNNER_NS=runners,    RUNNER_SA=ci-jobs,  RUNNER_TAGS=k8s)
+#   - "gitlab-runner-prod" en ns despliegue (RUNNER_NS=despliegue, RUNNER_SA=deployer, RUNNER_TAGS=prod-deploy)
+# Los runners van en máquinas separadas (nodo con label zona-runners y taint dedicado).
+gitlabUrl: https://gitlab.${DOMAIN}/
+certsSecretName: gitlab-runner-certs
+concurrent: 4
+checkInterval: 5
+rbac:
+  create: true
+  rules:
+    - apiGroups: [""]
+      resources: [pods, pods/exec, pods/attach, pods/log, secrets, configmaps, services]
+      verbs: [get, list, watch, create, patch, update, delete]
+runners:
+  secret: ${RUNNER_RELEASE}-token
+  config: |
+    [[runners]]
+      [runners.kubernetes]
+        namespace = "${RUNNER_NS}"
+        image = "alpine:3.20"
+        privileged = false
+        service_account = "${RUNNER_SA}"
+        cpu_request = "100m"
+        memory_request = "256Mi"
+        memory_limit = "2Gi"
+        [runners.kubernetes.node_selector]
+          "sec.corp/zona-runners" = "true"
+        [runners.kubernetes.node_tolerations]
+          "sec.corp/runners=true" = "NoSchedule"
+nodeSelector:
+  sec.corp/zona-runners: "true"
+tolerations:
+  - { key: sec.corp/runners, operator: Equal, value: "true", effect: NoSchedule }
