@@ -1,0 +1,106 @@
+# Pipeline DevSecOps del documento ("Recorrido de un cambio de código"):
+#  1-2) SAST + detección de secretos + Trivy (SCA/IaC/SBOM) sobre el código
+#  3)   construcción de la imagen + Trivy sobre la imagen + despliegue en pruebas
+#  4)   ZAP (DAST) ataca la aplicación desplegada en pruebas
+#  5)   revisión por otra persona (regla de rama protegida / aprobación de MR)
+#  6)   Cosign firma la imagen con la clave "cosign" del transit de OpenBao
+#  7)   despliegue a producción: Kyverno verifica la firma; los secretos se piden a OpenBao
+variables:
+  CORP_DOMAIN: ${DOMAIN}
+  IMAGE: registry.${DOMAIN}/${CI_PROJECT_PATH}
+  BAO_ADDR: http://openbao.secretos.svc.cluster.local:8200
+  SSL_CERT_FILE: ${CI_SERVER_TLS_CA_FILE}
+
+stages: [test, build, scan, deploy-pruebas, dast, sign, deploy-prod]
+
+include:
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+
+default:
+  tags: [k8s]
+
+# ---------------------------------------------------------------- 2) Trivy sobre el código
+trivy-codigo:
+  stage: test
+  image: { name: "aquasec/trivy:0.58.1", entrypoint: [""] }
+  script:
+    - trivy fs --exit-code 1 --severity CRITICAL --scanners vuln,secret,misconfig .
+    - trivy fs --format cyclonedx --output sbom.cdx.json .
+  artifacts:
+    paths: [sbom.cdx.json]
+    expire_in: 90 days
+
+# ---------------------------------------------------------------- 3) Construcción
+construir:
+  stage: build
+  image: { name: "gcr.io/kaniko-project/executor:v1.23.2-debug", entrypoint: [""] }
+  script:
+    - cat "$CI_SERVER_TLS_CA_FILE" >> /kaniko/ssl/certs/ca-certificates.crt
+    - mkdir -p /kaniko/.docker
+    - printf '{"auths":{"registry.%s":{"username":"%s","password":"%s"}}}' "$CORP_DOMAIN" "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" > /kaniko/.docker/config.json
+    - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile Dockerfile
+        --destination "$IMAGE:$CI_COMMIT_SHORT_SHA" --digest-file digest.txt
+    - echo "DIGEST=$(cat digest.txt)" > build.env
+  artifacts:
+    reports: { dotenv: build.env }
+
+trivy-imagen:
+  stage: scan
+  image: { name: "aquasec/trivy:0.58.1", entrypoint: [""] }
+  variables:
+    TRIVY_USERNAME: $CI_REGISTRY_USER
+    TRIVY_PASSWORD: $CI_REGISTRY_PASSWORD
+  script:
+    - trivy image --exit-code 1 --severity CRITICAL "$IMAGE@$DIGEST"
+
+desplegar-pruebas:
+  stage: deploy-pruebas
+  image: alpine/k8s:1.31.4
+  environment: { name: pruebas }
+  script:
+    - sed "s#__IMAGE__#$IMAGE@$DIGEST#" k8s/pruebas.yaml | kubectl -n pruebas apply -f -
+    - kubectl -n pruebas rollout status deploy/demo-app --timeout=180s
+
+# ---------------------------------------------------------------- 4) DAST
+zap:
+  stage: dast
+  image: ghcr.io/zaproxy/zaproxy:stable
+  script:
+    - mkdir -p /zap/wrk && zap-baseline.py -t http://demo-app.pruebas.svc.cluster.local:8080 -r zap.html -J zap.json -I
+    - cp /zap/wrk/zap.* .
+  artifacts:
+    expose_as: "Informe ZAP (DAST)"
+    paths: [zap.html, zap.json]
+    when: always
+
+# ---------------------------------------------------------------- 6) Firma (solo rama protegida)
+firmar:
+  stage: sign
+  image: alpine:3.20
+  rules:
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+  id_tokens:
+    BAO_ID_TOKEN: { aud: openbao }
+  script:
+    - apk add --no-cache cosign curl jq >/dev/null
+    - export VAULT_ADDR="$BAO_ADDR"
+    - >
+      export VAULT_TOKEN=$(curl -sf -X POST "$BAO_ADDR/v1/auth/gitlab/login"
+      -d "{\"role\":\"cosign-signer\",\"jwt\":\"$BAO_ID_TOKEN\"}" | jq -r .auth.client_token)
+    - cosign login "registry.$CORP_DOMAIN" -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD"
+    - cosign sign --yes --tlog-upload=false --key hashivault://cosign "$IMAGE@$DIGEST"
+
+# ---------------------------------------------------------------- 7) Producción
+desplegar-produccion:
+  stage: deploy-prod
+  image: alpine/k8s:1.31.4
+  tags: [prod-deploy]
+  environment: { name: produccion }
+  rules:
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+      when: manual
+  script:
+    # Kyverno rechaza el pod si la imagen no está firmada con la clave de OpenBao
+    - kubectl -n apps set image deploy/demo-app app="$IMAGE@$DIGEST"
+    - kubectl -n apps rollout status deploy/demo-app --timeout=180s
