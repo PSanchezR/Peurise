@@ -1,0 +1,188 @@
+# Sensores en TODOS los nodos ("una máquina sin agente es un punto ciego"):
+#  - Agente de Wazuh: FIM del host, inventario, vulnerabilidades, CIS, y lectura de los
+#    registros de todos los contenedores (BunkerWeb, Keycloak, OpenBao, GitLab...) y de Suricata.
+#  - Suricata en modo IDS (solo alerta) sobre la interfaz del nodo: tráfico entre zonas.
+#    El modo IPS (bloqueo) va en OPNsense, en la interfaz de Internet.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wazuh-agent-config
+  namespace: sensores
+data:
+  instalar-y-arrancar.sh: |
+    #!/bin/sh
+    set -eu
+    if [ ! -x /var/ossec/bin/wazuh-control ]; then
+      apt-get update -qq
+      apt-get install -y -qq curl gnupg lsb-release >/dev/null
+      curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor -o /usr/share/keyrings/wazuh.gpg
+      echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" > /etc/apt/sources.list.d/wazuh.list
+      apt-get update -qq
+      WAZUH_MANAGER="wazuh.wazuh.svc.cluster.local" \
+      WAZUH_REGISTRATION_SERVER="wazuh.wazuh.svc.cluster.local" \
+      WAZUH_REGISTRATION_PASSWORD="$(cat /authd/authd.pass)" \
+      WAZUH_AGENT_NAME="k8s-${NODE_NAME}" \
+      WAZUH_AGENT_GROUP="kubernetes" \
+        apt-get install -y -qq wazuh-agent=${WAZUH_AGENT_VERSION}
+    fi
+    # Conexión de eventos a los workers (1514) y alta contra el master (1515)
+    sed -i "s#<address>.*</address>#<address>wazuh-workers.wazuh.svc.cluster.local</address>#" /var/ossec/etc/ossec.conf
+    # Fuentes adicionales: contenedores y Suricata
+    if ! grep -q "sec.corp localfiles" /var/ossec/etc/ossec.conf; then
+      cat /config/localfiles.xml >> /var/ossec/etc/ossec.conf
+    fi
+    /var/ossec/bin/wazuh-control start
+    exec tail -F /var/ossec/logs/ossec.log
+  localfiles.xml: |
+    <!-- sec.corp localfiles -->
+    <ossec_config>
+      <localfile>
+        <log_format>json</log_format>
+        <location>/var/log/suricata/eve.json</location>
+      </localfile>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/containers/bunkerweb-*.log</location>
+      </localfile>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/containers/keycloak-*.log</location>
+      </localfile>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/containers/openbao-*.log</location>
+      </localfile>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/containers/gitlab-*_audit-*.log</location>
+      </localfile>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/containers/guacamole-*.log</location>
+      </localfile>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/containers/restic-*.log</location>
+      </localfile>
+      <localfile>
+        <log_format>syslog</log_format>
+        <location>/var/log/containers/kube-apiserver-*.log</location>
+      </localfile>
+      <syscheck>
+        <directories realtime="yes" check_all="yes">/host/etc</directories>
+        <directories check_all="yes">/host/usr/bin,/host/usr/sbin</directories>
+        <directories check_all="yes">/host/etc/kubernetes</directories>
+      </syscheck>
+    </ossec_config>
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: wazuh-agent
+  namespace: sensores
+  labels: { app: wazuh-agent }
+spec:
+  selector: { matchLabels: { app: wazuh-agent } }
+  template:
+    metadata:
+      labels: { app: wazuh-agent }
+    spec:
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      tolerations: [ { operator: Exists } ]
+      initContainers:
+        # Wazuh indexer y OpenSearch (Shuffle) necesitan vm.max_map_count alto en el nodo.
+        - name: sysctl
+          image: busybox:1.36
+          command: ["sh", "-c", "sysctl -w vm.max_map_count=262144"]
+          securityContext: { privileged: true }
+      containers:
+        - name: agent
+          image: debian:bookworm-slim
+          command: ["/bin/sh", "/config/instalar-y-arrancar.sh"]
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - { name: WAZUH_AGENT_VERSION, value: "${WAZUH_AGENT_VERSION}" }
+          securityContext: { privileged: true }
+          volumeMounts:
+            - { name: config,   mountPath: /config }
+            - { name: authd,    mountPath: /authd, readOnly: true }
+            - { name: ossec,    mountPath: /var/ossec }
+            - { name: varlog,   mountPath: /var/log, readOnly: true }
+            - { name: host,     mountPath: /host, readOnly: true }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits:   { memory: 512Mi }
+      volumes:
+        - name: config
+          configMap: { name: wazuh-agent-config }
+        - name: authd
+          secret: { secretName: wazuh-authd-pass, items: [ { key: authd.pass, path: authd.pass } ] }
+        - name: ossec
+          hostPath: { path: /var/lib/wazuh-agent-ossec, type: DirectoryOrCreate }
+        - name: varlog
+          hostPath: { path: /var/log }
+        - name: host
+          hostPath: { path: / }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: suricata
+  namespace: sensores
+  labels: { app: suricata }
+spec:
+  selector: { matchLabels: { app: suricata } }
+  template:
+    metadata:
+      labels: { app: suricata }
+    spec:
+      hostNetwork: true
+      automountServiceAccountToken: false
+      tolerations: [ { operator: Exists } ]
+      containers:
+        - name: suricata
+          image: jasonish/suricata:${SURICATA_VERSION}
+          args: ["-i", "${SURICATA_IFACE}"]
+          securityContext:
+            capabilities: { add: [NET_ADMIN, NET_RAW, SYS_NICE] }
+          volumeMounts:
+            - { name: logs,  mountPath: /var/log/suricata }
+            - { name: rules, mountPath: /var/lib/suricata }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { memory: 1Gi }
+      volumes:
+        - name: logs
+          hostPath: { path: /var/log/suricata, type: DirectoryOrCreate }
+        - name: rules
+          hostPath: { path: /var/lib/suricata, type: DirectoryOrCreate }
+---
+# Actualiza las reglas de Suricata (ET Open) cada noche y recarga.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: suricata-update
+  namespace: sensores
+spec:
+  schedule: "30 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          hostNetwork: true
+          containers:
+            - name: update
+              image: jasonish/suricata:${SURICATA_VERSION}
+              command: ["sh", "-c", "suricata-update && pkill -USR2 suricata || true"]
+              volumeMounts:
+                - { name: rules, mountPath: /var/lib/suricata }
+          hostPID: true
+          tolerations: [ { operator: Exists } ]
+          volumes:
+            - name: rules
+              hostPath: { path: /var/lib/suricata, type: DirectoryOrCreate }

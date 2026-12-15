@@ -1,0 +1,32 @@
+# Entrada a Wazuh para lo que vive FUERA del clúster: agentes de portátiles, PCs y
+# Windows Server (1514/1515) y syslog de OPNsense, equipos de red e impresoras (514).
+# En kind se publican en el host (ver cluster/kind-*.yaml); en OPNsense solo se permite
+# desde las VLAN internas, nunca desde Internet.
+apiVersion: v1
+kind: Service
+metadata: { name: wazuh-agentes-externos, namespace: wazuh }
+spec:
+  type: NodePort
+  selector: { app: wazuh-manager, node-type: worker }
+  ports:
+    - { name: eventos, port: 1514, targetPort: 1514, nodePort: 31514, protocol: TCP }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: wazuh-alta-externos, namespace: wazuh }
+spec:
+  type: NodePort
+  selector: { app: wazuh-manager, node-type: master }
+  ports:
+    - { name: registro, port: 1515, targetPort: 1515, nodePort: 31515, protocol: TCP }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: wazuh-syslog, namespace: wazuh }
+spec:
+  type: NodePort
+  # externalTrafficPolicy: Local conservaría la IP de origen, pero exige que el worker
+  # de Wazuh esté en el nodo que recibe el tráfico. Actívelo si fija ese nodo.
+  selector: { app: wazuh-manager, node-type: worker }
+  ports:
+    - { name: syslog-udp, port: 514, targetPort: 514, nodePort: 30514, protocol: UDP }

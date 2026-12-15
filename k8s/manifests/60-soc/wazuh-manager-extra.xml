@@ -1,0 +1,29 @@
+  <!-- ======== sec.corp: añadido por deploy.sh ======== -->
+  <!-- Registros de equipos sin agente: OPNsense, switches, impresoras (syslog 514) -->
+  <remote>
+    <connection>syslog</connection>
+    <port>514</port>
+    <protocol>udp</protocol>
+    <allowed-ips>${SYSLOG_ALLOWED_CIDR}</allowed-ips>
+  </remote>
+  <remote>
+    <connection>syslog</connection>
+    <port>514</port>
+    <protocol>tcp</protocol>
+    <allowed-ips>${SYSLOG_ALLOWED_CIDR}</allowed-ips>
+  </remote>
+  <!-- Solo las alertas de nivel alto disparan flujos en Shuffle (evita actuar por falsos positivos) -->
+  <integration>
+    <name>shuffle</name>
+    <hook_url>${SHUFFLE_HOOK_URL}</hook_url>
+    <level>${SHUFFLE_MIN_LEVEL}</level>
+    <alert_format>json</alert_format>
+  </integration>
+  <!-- Respuesta activa básica: bloqueo local de IP atacante en el host con agente (10 min) -->
+  <active-response>
+    <command>firewall-drop</command>
+    <location>local</location>
+    <rules_id>5712,5763,31151,31152,31153</rules_id>
+    <timeout>600</timeout>
+  </active-response>
+  <!-- ================================================== -->

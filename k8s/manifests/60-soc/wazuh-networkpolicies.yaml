@@ -1,0 +1,70 @@
+# Políticas de la zona de seguridad para el namespace "wazuh" (lo crea el kustomize oficial).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny, namespace: wazuh }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-dns, namespace: wazuh }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }, podSelector: { matchLabels: { k8s-app: kube-dns } } } ]
+      ports: [ { port: 53, protocol: UDP }, { port: 53, protocol: TCP } ]
+---
+# manager <-> indexer (9200) <-> dashboard, cluster de managers (1516), etc.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: intra-zona, namespace: wazuh }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: [ { from: [ { podSelector: {} } ] } ]
+  egress:  [ { to:   [ { podSelector: {} } ] } ]
+---
+# Agentes (1514 eventos, 1515 alta) y syslog 514 de equipos sin agente: desde cualquier zona.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: manager-agentes-syslog, namespace: wazuh }
+spec:
+  podSelector: { matchLabels: { app: wazuh-manager } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: 0.0.0.0/0 }
+        - namespaceSelector: {}
+      ports:
+        - { port: 1514, protocol: TCP }
+        - { port: 1515, protocol: TCP }
+        - { port: 514,  protocol: UDP }
+        - { port: 514,  protocol: TCP }
+---
+# Shuffle -> API de Wazuh (aislar equipo con respuesta activa)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: api-desde-soc, namespace: wazuh }
+spec:
+  podSelector: { matchLabels: { app: wazuh-manager } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: soc } } } ]
+      ports: [ { port: 55000 } ]
+---
+# Wazuh -> Shuffle (webhook), Keycloak vía BunkerWeb (SSO del panel), feed de vulnerabilidades (Internet)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: salida, namespace: wazuh }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: soc } }, podSelector: { matchLabels: { app: shuffle-backend } } } ]
+      ports: [ { port: 5001 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } } } ]
+      ports: [ { port: 8443 } ]
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0, except: [192.168.0.0/16, 10.96.0.0/12] } } ]
+      ports: [ { port: 443 } ]
