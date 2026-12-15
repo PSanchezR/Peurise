@@ -1,0 +1,348 @@
+# Segmentación Zero Trust: todo prohibido entre zonas salvo los flujos de la tabla
+# "Flujos de red que el firewall debe permitir" del documento.
+# Calico aplica estas políticas: dentro del clúster hace el papel de las reglas de
+# OPNsense entre VLAN. deploy.sh crea además, en cada namespace, un "default-deny"
+# (Ingress+Egress) y un "allow-dns" (función np_baseline).
+#
+# Los puertos son los del contenedor (targetPort), no los del Service.
+# "kubectl port-forward" no pasa por estas políticas: en el laboratorio sustituye
+# a la VPN de administradores + bastión.
+#
+# Rangos: pods 192.168.0.0/16, services 10.96.0.0/12. "Internet" = todo lo demás.
+
+# =============================================================== CAPA 1: PERÍMETRO
+# Internet -> BunkerWeb 443 (y 80 para redirigir a HTTPS)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: bunkerweb-desde-internet, namespace: perimetro }
+spec:
+  podSelector: { matchLabels: { app: bunkerweb } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: 0.0.0.0/0 }
+        - namespaceSelector: {}
+      ports: [ { port: 8080 }, { port: 8443 } ]
+---
+# BunkerWeb -> servidores de aplicación (tráfico ya filtrado por el WAF)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: bunkerweb-a-backends, namespace: perimetro }
+spec:
+  podSelector: { matchLabels: { app: bunkerweb } }
+  policyTypes: [Egress]
+  egress:
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: apps } } } ]
+      ports: [ { port: 8080 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: identidad } }, podSelector: { matchLabels: { app: keycloak } } } ]
+      ports: [ { port: 8080 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: desarrollo } }, podSelector: { matchLabels: { app: gitlab } } } ]
+      ports: [ { port: 80 }, { port: 5050 } ]
+---
+# =============================================================== CAPA 2: IDENTIDAD
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: intra-zona, namespace: identidad }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: [ { from: [ { podSelector: {} } ] } ]
+  egress:  [ { to:   [ { podSelector: {} } ] } ]
+---
+# Usuarios y consolas -> Keycloak (llegan a través de BunkerWeb); Guacamole lee las
+# claves públicas (JWKS); Shuffle usa la API de administración para desactivar cuentas.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: keycloak-entrada, namespace: identidad }
+spec:
+  podSelector: { matchLabels: { app: keycloak } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } }
+          podSelector: { matchLabels: { app: bunkerweb } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: gestion } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: soc } }
+      ports: [ { port: 8080 } ]
+---
+# Keycloak -> Directorio Activo / LDAP externo (federación) ; restic -> backup ; -> OpenBao
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: identidad-salida, namespace: identidad }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0, except: [192.168.0.0/16, 10.96.0.0/12] } } ]
+      ports: [ { port: 389 }, { port: 636 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: backup } } } ]
+      ports: [ { port: 8000 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: secretos } } } ]
+      ports: [ { port: 8200 } ]
+---
+# =============================================================== CAPA 2: BASTIÓN
+# Nadie entra a Guacamole por la red del clúster: solo por la "VPN" (port-forward).
+# Guacamole (guacd) -> servidores y equipos de red por SSH/RDP/VNC.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: guacamole-salida, namespace: gestion }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { podSelector: {} } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: identidad } }, podSelector: { matchLabels: { app: keycloak } } } ]
+      ports: [ { port: 8080 } ]
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0 } } ]
+      ports: [ { port: 22 }, { port: 3389 }, { port: 5900 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: backup } } } ]
+      ports: [ { port: 8000 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: secretos } } } ]
+      ports: [ { port: 8200 } ]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: intra-zona, namespace: gestion }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress: [ { from: [ { podSelector: {} } ] } ]
+---
+# =============================================================== CAPA 2: SECRETOS
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: intra-zona, namespace: secretos }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: [ { from: [ { podSelector: {} } ] } ]
+  egress:  [ { to:   [ { podSelector: {} } ] } ]
+---
+# Runners, aplicaciones, Restic y despliegue -> OpenBao 8200
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: openbao-entrada, namespace: secretos }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: openbao } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: runners } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: despliegue } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: apps } }
+        - namespaceSelector: { matchLabels: { sec.corp/backup-client: "true" } }
+      ports: [ { port: 8200 } ]
+---
+# OpenBao -> API de Kubernetes (TokenReview), Keycloak/GitLab vía BunkerWeb (OIDC/JWKS), backup
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: openbao-salida, namespace: secretos }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0 } } ]
+      ports: [ { port: 6443 }, { port: 443 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } } } ]
+      ports: [ { port: 8443 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: backup } } } ]
+      ports: [ { port: 8000 } ]
+---
+# =============================================================== CAPA 2: BACKUP
+# Clientes de Restic -> rest-server 8000. El repositorio es append-only (inmutable).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: rest-server-entrada, namespace: backup }
+spec:
+  podSelector: { matchLabels: { app: rest-server } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [ { namespaceSelector: { matchLabels: { sec.corp/backup-client: "true" } } } ]
+      ports: [ { port: 8000 } ]
+---
+# =============================================================== CAPA 3: SOC (Shuffle)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: intra-zona, namespace: soc }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: [ { from: [ { podSelector: {} } ] } ]
+  egress:  [ { to:   [ { podSelector: {} } ] } ]
+---
+# Wazuh -> Shuffle (webhook de alertas)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: shuffle-webhook-desde-wazuh, namespace: soc }
+spec:
+  podSelector: { matchLabels: { app: shuffle-backend } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: wazuh } } } ]
+      ports: [ { port: 5001 } ]
+---
+# Shuffle -> API de Wazuh (55000), Keycloak, GitLab, OPNsense (externo, 443) y API de K8s (orborus)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: shuffle-acciones, namespace: soc }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: wazuh } } } ]
+      ports: [ { port: 55000 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: identidad } }, podSelector: { matchLabels: { app: keycloak } } } ]
+      ports: [ { port: 8080 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: desarrollo } }, podSelector: { matchLabels: { app: gitlab } } } ]
+      ports: [ { port: 80 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } } } ]
+      ports: [ { port: 8443 } ]
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0, except: [192.168.0.0/16, 10.96.0.0/12] } } ]
+      ports: [ { port: 443 }, { port: 6443 } ]
+---
+# =============================================================== CAPA 4: GITLAB
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: intra-zona, namespace: desarrollo }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: [ { from: [ { podSelector: {} } ] } ]
+  egress:  [ { to:   [ { podSelector: {} } ] } ]
+---
+# Usuarios y runners llegan por BunkerWeb (HTTPS 443); Shuffle abre incidencias por la API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: gitlab-entrada, namespace: desarrollo }
+spec:
+  podSelector: { matchLabels: { app: gitlab } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } }
+          podSelector: { matchLabels: { app: bunkerweb } }
+      ports: [ { port: 80 }, { port: 5050 } ]
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: soc } } } ]
+      ports: [ { port: 80 } ]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: gitlab-salida, namespace: desarrollo }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } } } ]
+      ports: [ { port: 8443 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: backup } } } ]
+      ports: [ { port: 8000 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: secretos } } } ]
+      ports: [ { port: 8200 } ]
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0, except: [192.168.0.0/16] } } ]
+      ports: [ { port: 6443 }, { port: 443 } ]
+---
+# =============================================================== CAPA 4: RUNNERS
+# Runners aislados: GitLab (vía BunkerWeb), OpenBao, entorno de pruebas e Internet
+# (dependencias y base de datos de Trivy). SIN acceso a apps ni bbdd (producción).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: runners-salida, namespace: runners }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { podSelector: {} } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } } } ]
+      ports: [ { port: 8443 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: secretos } } } ]
+      ports: [ { port: 8200 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: pruebas } } } ]
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0, except: [192.168.0.0/16, 10.96.0.0/12] } } ]
+      ports: [ { port: 80 }, { port: 443 }, { port: 6443 } ]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: intra-zona, namespace: runners }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress: [ { from: [ { podSelector: {} } ] } ]
+---
+# Runner de despliegue a producción: solo GitLab, OpenBao y la API de Kubernetes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: despliegue-salida, namespace: despliegue }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { podSelector: {} } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } } } ]
+      ports: [ { port: 8443 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: secretos } } } ]
+      ports: [ { port: 8200 } ]
+    - to: [ { ipBlock: { cidr: 0.0.0.0/0, except: [192.168.0.0/16, 10.96.0.0/12] } } ]
+      ports: [ { port: 6443 } ]
+---
+# Entorno de pruebas: solo lo alcanzan los runners (despliegue + ataque DAST con ZAP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: pruebas-entrada, namespace: pruebas }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: runners } }
+        - podSelector: {}
+---
+# =============================================================== PRODUCCIÓN
+# Servidores de aplicación: tráfico web solo desde BunkerWeb.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: apps-entrada, namespace: apps }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: perimetro } }
+          podSelector: { matchLabels: { app: bunkerweb } }
+      ports: [ { port: 8080 } ]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: apps-salida, namespace: apps }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: bbdd } } } ]
+      ports: [ { port: 5432 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: secretos } } } ]
+      ports: [ { port: 8200 } ]
+---
+# Bases de datos: solo aceptan conexiones de los servidores de aplicación.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: bbdd-entrada, namespace: bbdd }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: apps } } } ]
+      ports: [ { port: 5432 } ]
+    - from: [ { podSelector: {} } ]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: bbdd-salida, namespace: bbdd }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [ { podSelector: {} } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: backup } } } ]
+      ports: [ { port: 8000 } ]
+    - to: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: secretos } } } ]
+      ports: [ { port: 8200 } ]
